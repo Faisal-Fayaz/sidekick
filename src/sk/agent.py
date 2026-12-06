@@ -45,6 +45,7 @@ from .tools import (
     tool_sysinfo,
     tools_schema,
 )
+from .tools.result import ToolOutput, tool_succeeded
 from .trust import fence_block
 from .verify import VERIFY_REPAIR_BUDGET as _VERIFY_REPAIR_BUDGET
 
@@ -602,8 +603,9 @@ def _run_tools_batch(
                 read_only=read_only,
                 plan_mode=plan_mode,
             )
-            succeeded[i] = approved and not _tool_result_failed(result)
-            return result
+            ok = approved and tool_succeeded(result)
+            succeeded[i] = ok
+            return ToolOutput(result, ok=ok)
         except Exception as e:
             succeeded[i] = False
             return f"Error: tool '{name}' crashed: {e}"
@@ -681,10 +683,6 @@ def _run_tool_cached(
         except Exception:
             pass
     return (result, False)
-
-
-def _tool_result_failed(result: str) -> bool:
-    return result.startswith("Error") or "blocked" in result[:60].lower()
 
 
 def _gated_dispatch(
@@ -841,7 +839,7 @@ def _gated_dispatch(
     from .hooks import post_tool_use as _post_hook
 
     _post_hook(session, name, args, result)
-    failed = _tool_result_failed(result)
+    failed = not tool_succeeded(result)
     _record_tool_outcome(session, name, target, failed)
     log_tool_run(
         session, name, audited_target, approved=True, provider=provider, host=host, ok=not failed
@@ -2324,9 +2322,7 @@ def _record_completed(
     try:
         for (name, args), (result, _) in zip(batch, outs):
             target = _tool_target(name, args or {})
-            if isinstance(result, str) and (
-                result.startswith("Error") or "blocked" in result[:60].lower()
-            ):
+            if isinstance(result, str) and not tool_succeeded(result):
                 if evidence is not None:
                     _append_evidence(evidence, target, result)
                 continue

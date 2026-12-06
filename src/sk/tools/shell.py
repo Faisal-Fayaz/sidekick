@@ -20,6 +20,7 @@ import subprocess
 import threading
 
 from ..procutil import run_bounded
+from .result import ToolOutput
 
 
 def _normalize_shell(cmd: str) -> str:
@@ -127,7 +128,7 @@ def tool_shell(cmd: str, timeout: int = 30, cwd: str = "") -> str:
             out += "\n... [output cap reached — the process was killed]"
         elif res.timed_out:
             return f"Error: timed out after {timeout}s"
-        return f"$ {cmd}\n[exit {res.returncode}]\n{out}"
+        return ToolOutput(f"$ {cmd}\n[exit {res.returncode}]\n{out}", ok=res.returncode == 0)
     except Exception as e:
         return f"Error: {e}"
 
@@ -485,4 +486,4 @@ def tool_shell_session(cmd: str, session: str = "default", timeout: int = 30) ->
     out = "\n".join(out_lines).strip() or "(no output)"
     if len(out) > 6000:
         out = out[:6000] + "\n... [truncated]"
-    return f"$ {cmd}\n[exit {rc}]\n{out}"
+    return ToolOutput(f"$ {cmd}\n[exit {rc}]\n{out}", ok=rc == 0)

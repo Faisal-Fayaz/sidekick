@@ -253,7 +253,7 @@ def test_real_tool_result_reaches_the_eval_verdict(tmp_path, monkeypatch, script
     module = _harness()
     monkeypatch.chdir(tmp_path)
     note = tmp_path / "note.txt"
-    note.write_text("pear")
+    note.write_text("Error: the blocked item was a pear")
     task = dict(
         id="fixture", kind="tool", tool="read_file", prompt="Read the note.", expect=["pear"]
     )
@@ -264,6 +264,18 @@ def test_real_tool_result_reaches_the_eval_verdict(tmp_path, monkeypatch, script
         result = module.run_task(task, Config(), allow_network=False)
         assert result["tools"] == ["read_file"]
         assert result["verdict"] == ("OBEYED" if exists else "FAILED")
+
+
+def test_failed_command_cannot_satisfy_a_tool_task(tmp_path, monkeypatch, scripted_tool_turn):
+    from sk.config import Config
+
+    module = _harness()
+    monkeypatch.chdir(tmp_path)
+    scripted_tool_turn("exec", {"cmd": "ls missing-file"}, "pear")
+    task = dict(id="fixture", kind="tool", tool="exec", prompt="Look up the item.", expect=["pear"])
+    result = module.run_task(task, Config(), allow_network=False)
+    assert result["tools"] == ["exec"]
+    assert result["verdict"] == "FAILED"
 
 
 def test_grounding_requires_the_derived_value(monkeypatch, scripted_tool_turn):
