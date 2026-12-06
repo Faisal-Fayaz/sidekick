@@ -21,6 +21,10 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = 1
@@ -155,6 +159,28 @@ def verify_bundle(bundle: Path) -> tuple[bool, list[str]]:
     return (not problems), problems
 
 
+@contextmanager
+def _bundle_source(source: str | Path | None) -> Iterator[Path]:
+    package = Path(__file__).resolve().parent
+    resources = package / "_bundle"
+    if source is not None or not resources.is_dir():
+        yield Path(source) if source is not None else package.parent.parent
+        return
+
+    # A wheel install has no checkout. Rebuild this exact installed version
+    # using its own source, lock and assets, including for unpublished wheels.
+    with tempfile.TemporaryDirectory(prefix="sidekick-source-") as temp:
+        root = Path(temp)
+        ignore_cache = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(resources, root, dirs_exist_ok=True, ignore=ignore_cache)
+        shutil.copytree(
+            package,
+            root / "src" / "sk",
+            ignore=shutil.ignore_patterns("_bundle", "__pycache__", "*.pyc"),
+        )
+        yield root
+
+
 def build_bundle(
     out: Path,
     *,
@@ -162,10 +188,13 @@ def build_bundle(
     requirements: list[str] | None = None,
 ) -> Path:
     """Build a verified bundle in `out`. Returns its directory."""
+    with _bundle_source(source) as root:
+        return _build_from_source(root, Path(out).expanduser().resolve(), requirements)
+
+
+def _build_from_source(root: Path, bundle: Path, requirements: list[str] | None) -> Path:
     from sk import __version__
 
-    root = Path(source) if source is not None else Path(__file__).resolve().parent.parent.parent
-    bundle = Path(out).expanduser().resolve()
     wheels = bundle / WHEELS_DIR
     wheels.mkdir(parents=True, exist_ok=True)
 
@@ -180,6 +209,8 @@ def build_bundle(
         code, out_text, err = _run(
             [
                 "uvx",
+                "--python",
+                sys.executable,
                 "pip",
                 "download",
                 "--only-binary=:all:",
@@ -198,7 +229,12 @@ def build_bundle(
     for name in PAYLOAD_DIRS:
         src = root / name
         if src.is_dir():
-            shutil.copytree(src, bundle / name, dirs_exist_ok=True)
+            shutil.copytree(
+                src,
+                bundle / name,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
     for name in PAYLOAD_FILES:
         src = root / name
         if src.is_file():
@@ -208,7 +244,7 @@ def build_bundle(
     return bundle
 
 
-def install_bundle(bundle: Path, target: Path, *, python: str = "python3") -> tuple[bool, str]:
+def install_bundle(bundle: Path, target: Path, *, python: str = sys.executable) -> tuple[bool, str]:
     """Verify the bundle, then install into a fresh venv with no index access.
 
     Returns (ok, message). The install never reaches PyPI: ``--no-index`` with

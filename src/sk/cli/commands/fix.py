@@ -80,21 +80,12 @@ def fix_cmd(
         deny=denied,
     )
 
-    edited: list[str] = []
-
-    def on_tool(name: str, args: dict, _result) -> None:
-        if name in ("write_file", "edit_file"):
-            path = str((args or {}).get("path", "")).strip()
-            if path and path not in edited:
-                edited.append(path)
-
     sink: dict = {}
     with data_mode() if as_json else nullcontext():
         answer = run_agent(
             FIX_PROMPT.format(problem=problem),
             [],
             cfg,
-            on_tool=on_tool,
             approve=approve,
             session=session,
             trust_project_checks=trust_project_checks,
@@ -110,7 +101,7 @@ def fix_cmd(
                 {
                     "problem": problem,
                     "answer": answer,
-                    "edited": list(edited),
+                    "edited": sink.get("edited", []),
                     "verdict": verdict,
                     "repair_rounds": int(sink.get("repairs_used") or 0),
                     "verification": report.to_dict() if report is not None else None,

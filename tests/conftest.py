@@ -114,3 +114,25 @@ def egress_test_hosts(monkeypatch):
         extra = extra + tuple(hosts)
 
     return _add
+
+
+@pytest.fixture
+def scripted_tool_turn(monkeypatch):
+    """Script the provider replies, leaving the real agent loop and dispatch in place."""
+    import json
+    from unittest.mock import Mock
+
+    from sk.backends import FunctionCall, ToolCall, Turn
+
+    def install(name, args, answer, *, text_call=False):
+        backend = Mock()
+        backend.max_tokens.return_value = 500
+        if text_call:
+            first = Turn(content=json.dumps({"tool": name, "args": args}))
+        else:
+            first = Turn(tool_calls=[ToolCall("call", FunctionCall(name, json.dumps(args)))])
+        backend.stream_turn.side_effect = [first, Turn(content=answer)]
+        monkeypatch.setattr("sk.backends.backend_for", lambda *a, **kw: backend)
+        monkeypatch.setattr("sk.agent.make_summarizer", lambda cfg: None)
+
+    return install

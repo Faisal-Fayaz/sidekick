@@ -14,9 +14,15 @@ Targets:
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterable
 
 DEFAULT_MAX_FILES = 200
@@ -70,6 +76,7 @@ class FileDiff:
     deletions: int = 0
     hunks: tuple[Hunk, ...] = ()
     skipped: str = ""
+    new_blob: str = ""
 
     def changed_new_lines(self) -> set[int]:
         """Added lines (``+``) in the new file, excluding the ``+++`` header."""
@@ -116,18 +123,103 @@ class DiffModel:
     def text(self) -> str:
         return self.raw
 
+    def file_source(self, file: FileDiff) -> str | None:
+        """Return the new side of the reviewed file for whole-file checks."""
+        if file.status == "D":
+            return None
+        if file.new_blob:
+            ok, body, _ = _run_git(self.repo_root, "cat-file", "blob", file.new_blob)
+            if ok:
+                return body
+        if self.target == "worktree":
+            path = Path(self.repo_root) / file.path
+            if not path.is_symlink():
+                try:
+                    return path.read_text(errors="replace")
+                except OSError:
+                    pass
+        # A remote PR may have no corresponding objects in the local clone.
+        # A complete added-file hunk already contains the entire postimage.
+        if file.status == "A" and len(file.hunks) == 1:
+            hunk = file.hunks[0]
+            lines = [line[1:] for line in hunk.lines if line.startswith("+")]
+            if hunk.new_start == 1 and len(lines) == hunk.new_count:
+                return "\n".join(lines)
+        return None
 
-def _run_git(repo: str, *args: str, timeout: int = 30) -> tuple[bool, str, str]:
+
+def _run_git(
+    repo: str, *args: str, timeout: int = 30, env: dict[str, str] | None = None
+) -> tuple[bool, str, str]:
     try:
         r = subprocess.run(
             ["git", "-C", repo, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
+            errors="replace",
         )
         return r.returncode == 0, (r.stdout or ""), (r.stderr or "").strip()
     except Exception as e:
         return False, "", str(e)
+
+
+@contextmanager
+def verification_root(diff: DiffModel) -> Iterator[str]:
+    """Materialize tracked files for verification of an index or commit."""
+    repo = diff.repo_root
+    if diff.target == "worktree":
+        yield repo
+        return
+    staged = diff.target == "staged"
+    revision = diff.meta.get("head_sha", "")
+    if not staged and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise DiffError("the reviewed revision is unavailable for verification")
+    with tempfile.TemporaryDirectory(prefix="sidekick-verify-") as temp:
+        index = Path(temp) / "index"
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        if staged:
+            ok, location, err = _run_git(repo, "rev-parse", "--git-path", "index")
+            if not ok:
+                raise DiffError(f"could not locate the Git index: {err}")
+            shutil.copyfile(Path(repo) / location.strip(), index)
+        else:
+            ok, _, err = _run_git(repo, "read-tree", revision, env=env)
+            if not ok:
+                raise DiffError(f"could not read the reviewed revision: {err}")
+        ok, listing, err = _run_git(repo, "ls-files", "--stage", "-z", env=env)
+        if not ok:
+            raise DiffError(f"could not read the verification index: {err}")
+        blobs = {}
+        for record in listing.split("\0"):
+            info, sep, path = record.partition("\t")
+            if sep:
+                _mode, oid, stage = info.split()
+                if stage != "0":
+                    raise DiffError("resolve conflicting index entries before verification")
+                blobs[path] = oid
+        for file in diff.files:
+            blob = blobs.get(file.path, "")
+            if (file.status == "D" and blob) or (
+                file.status != "D" and file.new_blob and not blob.startswith(file.new_blob)
+            ):
+                raise DiffError(
+                    f"the selected revision changed for {file.path}; run the review again"
+                )
+        root = Path(temp) / "checkout"
+        root.mkdir()
+        ok, _, err = _run_git(
+            repo,
+            "checkout-index",
+            "--all",
+            "--ignore-skip-worktree-bits",
+            f"--prefix={root}/",
+            env=env,
+        )
+        if not ok:
+            raise DiffError(f"could not prepare the reviewed files: {err}")
+        yield str(root)
 
 
 def repo_root(cwd: str = "") -> str:
@@ -160,7 +252,7 @@ def resolve_target(
 
 def _diff_args(repo: str, target: str, path: str) -> tuple[list[str], str]:
     """Return (git argv after `diff`, human ref label)."""
-    args = ["--no-color", "--no-ext-diff", "--find-renames", "--unified=3"]
+    args = ["--no-color", "--no-ext-diff", "--full-index", "--find-renames", "--unified=3"]
     if target == "staged":
         args.append("--cached")
         ref = "staged"
@@ -180,7 +272,15 @@ def _diff_args(repo: str, target: str, path: str) -> tuple[list[str], str]:
             ref = sha
         else:
             # Root commit: git show emits the commit as a full addition.
-            args = ["show", "--no-color", "--no-ext-diff", "--unified=3", "--format=", sha]
+            args = [
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--full-index",
+                "--unified=3",
+                "--format=",
+                sha,
+            ]
             ref = sha
     else:
         args.append("HEAD")
@@ -237,6 +337,7 @@ def parse_unified_diff(
 
     cur_path = ""
     cur_old = ""
+    new_blob = ""
     cur_status = "M"
     cur_binary = False
     cur_hunks: list[Hunk] = []
@@ -263,7 +364,7 @@ def parse_unified_diff(
         in_hunk = False
 
     def flush_file() -> None:
-        nonlocal cur_path, cur_old, cur_status, cur_binary, cur_hunks
+        nonlocal cur_path, cur_old, cur_status, cur_binary, cur_hunks, new_blob
         flush_hunk()
         if not cur_path:
             cur_hunks = []
@@ -273,6 +374,8 @@ def parse_unified_diff(
             adds = sum(1 for h in cur_hunks for ln in h.lines if ln.startswith("+"))
             dels = sum(1 for h in cur_hunks for ln in h.lines if ln.startswith("-"))
         status, old = name_status.get(cur_path, (cur_status, cur_old))
+        if status == "M":
+            status = cur_status
         if not cur_binary:
             cur_binary = binary
         reason = _skip_reason(cur_path, cur_binary)
@@ -290,10 +393,12 @@ def parse_unified_diff(
                     additions=adds,
                     deletions=dels,
                     hunks=tuple(cur_hunks),
+                    new_blob=new_blob,
                 )
             )
         cur_path = ""
         cur_old = ""
+        new_blob = ""
         cur_status = "M"
         cur_binary = False
         cur_hunks = []
@@ -306,6 +411,11 @@ def parse_unified_diff(
                 cur_old = m.group(1)
                 cur_path = m.group(2)
                 cur_status = "M"
+            continue
+        if not in_hunk and line.startswith("index "):
+            match = re.fullmatch(r"index [0-9a-f]+\.\.([0-9a-f]{4,64})(?: [0-7]+)?", line)
+            if match:
+                new_blob = match[1]
             continue
         if line.startswith("new file mode"):
             cur_status = "A"
@@ -323,11 +433,11 @@ def parse_unified_diff(
         if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
             cur_binary = True
             continue
-        if line.startswith("--- "):
+        if not in_hunk and line.startswith("--- "):
             if line.startswith("--- /dev/null"):
                 cur_status = "A"
             continue
-        if line.startswith("+++ "):
+        if not in_hunk and line.startswith("+++ "):
             if line.startswith("+++ /dev/null"):
                 cur_status = "D"
             else:
@@ -402,6 +512,11 @@ def collect_diff(
         ref = f"PR #{int(pr)}"
     else:
         args, ref = _diff_args(repo, target, path)
+        if target.startswith(("base:", "commit:")):
+            head = target.split(":", 1)[1] if target.startswith("commit:") else "HEAD"
+            resolved, oid, _ = _run_git(repo, "rev-parse", "--verify", f"{head}^{{commit}}")
+            if resolved:
+                meta["head_sha"] = oid.strip()
         # `commit:` may return a `git show` argv; everything else is `git diff`.
         if args and args[0] == "show":
             ok, diff_text, err = _run_git(repo, *args)
@@ -471,22 +586,41 @@ def changed_line_sets(diff: DiffModel) -> dict[str, set[int]]:
     return {f.path: f.changed_new_lines() for f in diff.files}
 
 
-def iter_chunks(diff: DiffModel, max_chars: int = 12_000) -> Iterable[str]:
-    """Yield one or more fenced diff chunks, preserving file boundaries."""
-    chunk: list[str] = []
-    used = 0
-    for f in diff.files:
-        body = f"### {f.path} ({f.status})\n" + "\n".join(
-            [ln for h in f.hunks for ln in (h.header, *h.lines)]
-        )
-        if chunk and used + len(body) > max_chars:
-            yield "\n\n".join(chunk)
-            chunk = []
-            used = 0
+@dataclass(frozen=True)
+class ReviewChunk:
+    text: str
+    changed_lines: int
+    truncated: bool
+
+
+def review_chunks(diff: DiffModel, max_chars: int = 12_000) -> Iterable[ReviewChunk]:
+    """Track the added lines actually sent to the model in each chunk."""
+    parts: list[str] = []
+    used = changed = 0
+    truncated = False
+    for file in diff.files:
+        header = f"### {file.path} ({file.status})"
+        rows = [row for hunk in file.hunks for row in (hunk.header, *hunk.lines)]
+        body = header + "\n" + "\n".join(rows)
+        if parts and used + 2 + len(body) > max_chars:
+            yield ReviewChunk("\n\n".join(parts), changed, truncated)
+            parts = []
+            used = changed = 0
+            truncated = False
         if len(body) > max_chars:
-            # A single huge file still goes in one piece; the engine caps it.
-            body = body[:max_chars] + "\n[diff chunk truncated]"
-        chunk.append(body)
-        used += len(body)
-    if chunk:
-        yield "\n\n".join(chunk)
+            # A partially displayed added line cannot count as reviewed.
+            body = body[:max_chars].rsplit("\n", 1)[0] if "\n" in body[:max_chars] else ""
+            rows = body.splitlines()[1:]
+            body += "\n[diff chunk truncated]"
+            truncated = True
+        used += len(body) + (2 if parts else 0)
+        changed += sum(row.startswith("+") for row in rows)
+        parts.append(body)
+    if parts:
+        yield ReviewChunk("\n\n".join(parts), changed, truncated)
+
+
+def iter_chunks(diff: DiffModel, max_chars: int = 12_000) -> Iterable[str]:
+    """Yield diff text for callers that do not need coverage information."""
+    for chunk in review_chunks(diff, max_chars):
+        yield chunk.text

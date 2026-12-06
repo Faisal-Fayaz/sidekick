@@ -57,6 +57,7 @@ def mcp_tools() -> list[dict]:
 def _call_tool(name: str, args: dict, allow_writes: bool) -> dict:
     """Execute one tool call. Returns an MCP content result (isError on refusal)."""
     from .tools import approval_tools, dispatch_tool
+    from .tools.result import tool_succeeded
 
     if not isinstance(args, dict):
         return {
@@ -88,7 +89,7 @@ def _call_tool(name: str, args: dict, allow_writes: bool) -> dict:
         result = dispatch_tool(name, args)
     except Exception as e:
         return {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}
-    failed = result.startswith("Error") or "blocked" in result[:60].lower()
+    failed = not tool_succeeded(result)
     return {"content": [{"type": "text", "text": result}], "isError": failed}
 
 

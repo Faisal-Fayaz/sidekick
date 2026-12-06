@@ -11,6 +11,7 @@ from .git import (
 )
 from .read import tool_exec, tool_list_dir, tool_read_file, tool_sysinfo
 from .repo_map import DEFAULT_REPO_MAP_TOKENS, tool_repo_map
+from .result import ToolOutput, tool_succeeded
 from .search import tool_glob_files, tool_search_code
 from .shell import tool_shell, tool_shell_session
 from .web import tool_read_url, tool_web_search
@@ -551,14 +552,14 @@ def dispatch_tool(name: str, args: dict) -> str:
     except Exception:
         denial = None
     if denial and policy is not None and policy.enforcing:
-        return denial
+        return ToolOutput(denial, ok=False)
     result = _dispatch_builtin(name, args)
     try:
         note = note_for(policy, denial) if policy is not None else ""
     except Exception:
         note = ""
     if note:
-        return f"{result}\n{note}" if result else note
+        return ToolOutput(f"{result}\n{note}" if result else note, ok=tool_succeeded(result))
     return result
 
 

@@ -122,29 +122,29 @@ def parse_json(text: str) -> Any:
     """Best-effort parse of the first JSON value in a model response."""
     decoder = json.JSONDecoder()
     for candidate in _candidates(text):
-        for i, ch in enumerate(candidate):
-            if ch not in "[{":
-                continue
-            try:
-                obj, _ = decoder.raw_decode(candidate[i:])
-                return obj
-            except Exception:
-                continue
+        start = re.search(r"[\[{]", candidate)
+        if start is None:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(candidate, start.start())
+            return obj
+        except json.JSONDecodeError:
+            continue
     return None
 
 
 def parse_findings(text: str) -> list[dict[str, Any]]:
     obj = parse_json(text)
     if isinstance(obj, dict):
-        for key in ("findings", "results", "issues"):
-            if isinstance(obj.get(key), list):
-                return [x for x in obj[key] if isinstance(x, dict)]
-        # A single finding object is accepted too.
-        if {"file", "line", "problem"} <= set(obj):
+        if {"file", "line", "problem"} <= obj.keys():
             return [obj]
-    if isinstance(obj, list):
-        return [x for x in obj if isinstance(x, dict)]
-    return []
+        for key in ("findings", "results", "issues"):
+            if key in obj:
+                obj = obj[key]
+                break
+    if isinstance(obj, list) and all(isinstance(item, dict) for item in obj):
+        return obj
+    raise ModelError("model response did not contain a valid findings list")
 
 
 def parse_assessment(text: str) -> dict[str, Any] | None:

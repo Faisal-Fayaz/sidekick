@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from ..procutil import run_bounded
+from .result import ToolOutput
 
 ALLOWED_BINARIES = {
     "ls",
@@ -205,7 +206,7 @@ def tool_read_file(
         if start_line is None and end_line is None:
             if len(text) > limit:
                 text = text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
-            return text
+            return ToolOutput(text, ok=True)
 
         start, err = _parse_optional_int(start_line, "start_line")
         if err:
@@ -258,7 +259,7 @@ def tool_read_file(
             out += f"\n... [truncated before line {last + 1}; {remaining} lines not shown]"
         elif char_capped:
             out += f"\n... [line truncated at {limit} chars]"
-        return out
+        return ToolOutput(out, ok=True)
     except Exception as e:
         return f"Error: {e}"
 
@@ -279,7 +280,7 @@ def tool_exec(cmd: str, timeout: int = 15) -> str:
             out += "\n... [output cap reached — the process was killed]"
         elif res.timed_out:
             return f"Error: timed out after {timeout}s"
-        return f"$ {cmd}\n[exit {res.returncode}]\n{out}"
+        return ToolOutput(f"$ {cmd}\n[exit {res.returncode}]\n{out}", ok=res.returncode == 0)
     except Exception as e:
         return f"Error: {e}"
 

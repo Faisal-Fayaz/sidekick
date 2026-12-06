@@ -27,7 +27,10 @@ def test_parse_findings_variants():
     assert model.parse_findings('{"file":"a","line":1,"problem":"p"}') == [
         {"file": "a", "line": 1, "problem": "p"}
     ]
-    assert model.parse_findings("nope") == []
+    assert model.parse_findings('{"findings":[]}') == []
+    for invalid in ("nope", "{}", '{"findings":[]', '{"findings":null}', "[null]"):
+        with pytest.raises(model.ModelError):
+            model.parse_findings(invalid)
 
 
 def test_parse_assessment_variants():

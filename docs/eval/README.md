@@ -70,9 +70,9 @@ rot unnoticed between live runs.
 ## Results
 
 The published snapshot and the methodology live in [`results.md`](results.md).
-The short version, measured on a 4 GB box: the small local models answer the
-chat tasks and do not complete the tool tasks, and the harness can tell the
-difference between an answer and an action.
+The tool-dependent scores from both historical snapshots have been withdrawn.
+The previous recorder missed completed calls. A new live run is needed to measure
+tool use with the corrected recorder.
 
 ## Nightly
 

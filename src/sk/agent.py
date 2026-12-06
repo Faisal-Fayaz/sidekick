@@ -45,6 +45,7 @@ from .tools import (
     tool_sysinfo,
     tools_schema,
 )
+from .tools.result import ToolOutput, tool_succeeded
 from .trust import fence_block
 from .verify import VERIFY_REPAIR_BUDGET as _VERIFY_REPAIR_BUDGET
 
@@ -546,6 +547,7 @@ def _run_tools_batch(
     read_only: bool = False,
     plan_mode: bool = False,
     cancel=None,
+    on_tool_result: Callable[[str, dict, str, bool], None] | None = None,
 ) -> list[tuple[str, bool]]:
     """Run one turn's tool calls, returning [(result, repeated)] in input order.
 
@@ -573,6 +575,7 @@ def _run_tools_batch(
     host = _provider_host(cfg) if cfg is not None else ""
     keys = [_tool_target(name, args) for name, args in calls]
     results: list[tuple[str, bool] | None] = [None] * len(calls)
+    succeeded: list[bool | None] = [None] * len(calls)
     fresh: list[int] = []
     for i, key in enumerate(keys):
         if key in seen:
@@ -590,7 +593,7 @@ def _run_tools_batch(
     def run_one(i: int) -> str:
         name, args = calls[i]
         try:
-            result, _ = _gated_dispatch(
+            result, approved = _gated_dispatch(
                 name,
                 args,
                 approve,
@@ -600,8 +603,11 @@ def _run_tools_batch(
                 read_only=read_only,
                 plan_mode=plan_mode,
             )
-            return result
+            ok = approved and tool_succeeded(result)
+            succeeded[i] = ok
+            return ToolOutput(result, ok=ok)
         except Exception as e:
+            succeeded[i] = False
             return f"Error: tool '{name}' crashed: {e}"
 
     if _cancelled():
@@ -627,7 +633,11 @@ def _run_tools_batch(
     for i in fresh:
         if results[i] is None:
             results[i] = (CANCELLED_TEXT, False)
-        seen[keys[i]] = results[i][0]  # type: ignore[index]
+        result = results[i][0]  # type: ignore[index]
+        seen[keys[i]] = result
+        ok = succeeded[i]
+        if on_tool_result is not None and ok is not None:
+            on_tool_result(*calls[i], result, ok)
         if on_tool is not None:
             try:
                 on_tool(calls[i][0], calls[i][1])
@@ -829,7 +839,7 @@ def _gated_dispatch(
     from .hooks import post_tool_use as _post_hook
 
     _post_hook(session, name, args, result)
-    failed = result.startswith("Error") or "blocked" in result[:60].lower()
+    failed = not tool_succeeded(result)
     _record_tool_outcome(session, name, target, failed)
     log_tool_run(
         session, name, audited_target, approved=True, provider=provider, host=host, ok=not failed
@@ -2312,9 +2322,7 @@ def _record_completed(
     try:
         for (name, args), (result, _) in zip(batch, outs):
             target = _tool_target(name, args or {})
-            if isinstance(result, str) and (
-                result.startswith("Error") or "blocked" in result[:60].lower()
-            ):
+            if isinstance(result, str) and not tool_succeeded(result):
                 if evidence is not None:
                     _append_evidence(evidence, target, result)
                 continue
@@ -2496,13 +2504,17 @@ def run_agent(
     cancel=None,
     backend=None,
     verify_sink: dict | None = None,
+    on_tool_result: Callable[[str, dict, str, bool], None] | None = None,
 ) -> str:
     """One agent turn with up to the effective step budget (explicit user
     config wins, else the model profile, else the configured default).
     Returns final text.
 
     approve(name, args) -> bool: gate for APPROVAL_TOOLS. If None, auto-approve.
-    on_tool(name, args, result_or_denied) is notification only.
+    on_tool(name, args) is the display notification.
+    on_tool_result(name, args, result, ok) receives each fresh tool outcome
+    in call order, including failures and denials. Cache hits and calls
+    cancelled before dispatch have no new outcome.
     on_reasoning(chunk) receives thinking deltas separately when given.
     auto_approve only changes the prompt line (tool gating is the caller's
     approve callback); pass True when --yes/yolo so the model calls directly.
@@ -2606,6 +2618,17 @@ def run_agent(
     completed: list[str] = []  # per-turn tool work done (for error reports)
     evidence: list[str] = []  # capped excerpts of what those tools returned
     edited: list[str] = []  # write_file/edit_file targets (for post-edit verify)
+    if verify_sink is not None:
+        verify_sink["edited"] = edited
+
+    def record_result(name: str, args: dict, result: str, ok: bool) -> None:
+        if ok:
+            for path in _edited_paths([(name, args)]):
+                if path not in edited:
+                    edited.append(path)
+        if on_tool_result is not None:
+            on_tool_result(name, args, result, ok)
+
     repairs_used = 0  # verify-fail repair rounds consumed (capped)
 
     max_parallel = max_parallel_for(cfg.model)
@@ -2741,10 +2764,8 @@ def run_agent(
                 read_only=read_only,
                 plan_mode=plan_mode,
                 cancel=cancel,
+                on_tool_result=record_result,
             )
-            for p in _edited_paths(batch):
-                if p not in edited:
-                    edited.append(p)
             _record_completed(completed, batch, outs, evidence)
             combined = [
                 f"[tool {tname} result]\n{result}" for (tname, _), (result, _) in zip(batch, outs)
@@ -2878,10 +2899,9 @@ def run_agent(
             max_workers=max_parallel,
             read_only=read_only,
             plan_mode=plan_mode,
+            cancel=cancel,
+            on_tool_result=record_result,
         )
-        for p in _edited_paths(batch):
-            if p not in edited:
-                edited.append(p)
         for (tid, _tname, _targs), (result, _repeated) in zip(parsed, outs):
             messages.append({"role": "tool", "tool_call_id": tid, "content": result})
         _record_completed(completed, batch, outs, evidence)

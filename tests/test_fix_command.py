@@ -57,10 +57,12 @@ def _patch(monkeypatch, *, turns, verdicts):
         sink = kwargs.get("verify_sink")
         seen["sinks"].append(sink)
         turn = turns[min(len(seen["prompts"]) - 1, len(turns) - 1)]
-        on_tool = kwargs.get("on_tool")
-        if on_tool is not None:
-            for name, path in turn.get("edits", []):
-                on_tool(name, {"path": path}, "ok")
+        if sink is not None:
+            from sk.verify import edited_paths
+
+            sink["edited"] = edited_paths(
+                [(name, {"path": path}) for name, path in turn.get("edits", [])]
+            )
         if sink is not None and turn.get("edits"):
             # The agent only verifies what it changed; nothing edited means no
             # verdict at all.
@@ -227,3 +229,29 @@ def test_the_checks_run_once(monkeypatch):
 
     CliRunner().invoke(app, ["fix", "whatever"])
     assert len(seen["prompts"]) == 1, "the command ran a second agent turn"
+
+
+def test_real_write_and_denial_are_reported(tmp_path, monkeypatch, scripted_tool_turn):
+    import sk.cli.commands.fix as mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mod, "_cfg", _cfg)
+    file = tmp_path / "sample.py"
+    for allowed in (True, False):
+        scripted_tool_turn(
+            "write_file",
+            {"path": str(file), "content": "count = 4\n"},
+            "Finished.",
+            text_call=not allowed,
+        )
+        flags = ["--yes"] if allowed else ["--deny", "write_file"]
+        result = CliRunner().invoke(app, ["fix", "Set the count.", "--json", *flags])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.stdout)
+        assert report["edited"] == ([str(file)] if allowed else [])
+        assert report["verdict"] == ("pass" if allowed else "skipped")
+        if allowed:
+            assert file.read_text() == "count = 4\n"
+            file.unlink()
+        else:
+            assert not file.exists()

@@ -9,22 +9,11 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-from pathlib import Path
 from typing import Iterable, Mapping
 
 from .diff import DiffModel, FileDiff
 from .pack import ReviewRule, rule_applies
 from .schema import Finding
-
-
-def _line_text(path: Path, line: int) -> str:
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-        if 1 <= line <= len(lines):
-            return lines[line - 1].strip()[:240]
-    except Exception:
-        pass
-    return ""
 
 
 def _finding(
@@ -121,12 +110,9 @@ def _mutable_default(node: ast.AST) -> bool:
     )
 
 
-def _python_checks(fd: FileDiff, repo_root: str) -> list[Finding]:
-    if not fd.path.endswith(".py"):
-        return []
-    path = Path(repo_root) / fd.path
+def _python_checks(fd: FileDiff, source: str) -> list[Finding]:
+    lines = source.splitlines()
     try:
-        source = path.read_text(errors="replace")
         tree = ast.parse(source)
     except Exception:
         return []
@@ -141,7 +127,7 @@ def _python_checks(fd: FileDiff, repo_root: str) -> list[Finding]:
                 severity="major" if rule_id.startswith("security/") else "minor",
                 path=fd.path,
                 line=line,
-                evidence=_line_text(path, line),
+                evidence=lines[line - 1].strip()[:240],
                 problem=problem,
                 impact=impact,
                 suggestion=suggestion,
@@ -168,7 +154,7 @@ def _python_checks(fd: FileDiff, repo_root: str) -> list[Finding]:
         line = int(getattr(node, "lineno", 0) or 0)
         if line not in changed:
             continue
-        evidence = _line_text(path, line)
+        evidence = lines[line - 1].strip()[:240]
 
         if isinstance(node, ast.ExceptHandler) and node.type is None:
             emit(
@@ -305,6 +291,8 @@ def _python_checks(fd: FileDiff, repo_root: str) -> list[Finding]:
 def deterministic_findings(
     diff: DiffModel,
     rules: Iterable[ReviewRule] | Mapping[str, ReviewRule] | None = None,
+    *,
+    warnings: list[str] | None = None,
 ) -> list[Finding]:
     """Run all non-model checks under the effective review-pack rules.
 
@@ -323,10 +311,17 @@ def deterministic_findings(
 
     out: list[Finding] = []
     for fd in diff.files:
-        if fd.binary or fd.skipped:
+        if fd.binary or fd.skipped or fd.status == "D" or not fd.path.endswith(".py"):
+            continue
+        source = diff.file_source(fd)
+        if source is None:
+            if warnings is not None:
+                warnings.append(
+                    f"Built-in Python checks skipped for {fd.path}: reviewed file unavailable"
+                )
             continue
         try:
-            findings = _python_checks(fd, diff.repo_root)
+            findings = _python_checks(fd, source)
         except Exception:
             continue
         for finding in findings:

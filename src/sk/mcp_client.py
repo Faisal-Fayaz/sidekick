@@ -81,6 +81,8 @@ def _normalize_tools(result: dict) -> list[dict]:
 
 def _content_text(result: dict, name: str, tool: str) -> str:
     """Text rendering of a tools/call result (or an 'Error: ...' string)."""
+    from .tools.result import ToolOutput
+
     texts = []
     content = result.get("content", [])
     if isinstance(content, list):
@@ -90,7 +92,7 @@ def _content_text(result: dict, name: str, tool: str) -> str:
     out = "\n".join(texts).strip() or "(empty result)"
     if result.get("isError"):
         return "Error: " + out[:4000]
-    return out[:8000]
+    return ToolOutput(out[:8000], ok=True)
 
 
 # --- subprocess environment allowlist ---------------------------------------
