@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Iterable
+
+from .diff import FileDiff
 
 SEVERITIES = ("blocker", "major", "minor", "nit")
 CATEGORIES = ("correctness", "security", "performance", "maintainability", "tests", "style")
@@ -162,6 +163,10 @@ class ReviewReport:
     post_note: str = ""
     verification: dict[str, Any] | None = None
 
+    @property
+    def model_failed(self) -> bool:
+        return any(error.startswith("model chunk ") for error in self.errors)
+
     def counts(self) -> dict[str, int]:
         out = {s: 0 for s in SEVERITIES}
         for f in self.findings:
@@ -184,6 +189,7 @@ class ReviewReport:
                 "reviewed_lines": self.reviewed_lines,
                 "dropped": self.dropped,
                 "truncated": self.truncated,
+                "model_complete": not (self.model_failed or self.truncated),
             },
             "model": self.model,
             "provider": self.provider,
@@ -254,7 +260,9 @@ class ReviewReport:
         if self.verification:
             lines.extend(_verification_lines(self.verification))
         lines.append("")
-        if not self.findings:
+        if self.model_failed:
+            lines.append("**Model review incomplete.** See the review errors below.")
+        elif not self.findings:
             lines.append("_No evidence-backed findings._")
         for f in sorted(self.findings, key=lambda x: x.sort_key()):
             rng = f"{f.line}" + (f"-{f.end_line}" if f.end_line and f.end_line != f.line else "")
@@ -323,6 +331,16 @@ class ReviewReport:
                         }
                     },
                     "results": results,
+                    "invocations": [
+                        {
+                            "executionSuccessful": not self.model_failed,
+                            "toolExecutionNotifications": [
+                                {"level": "error", "message": {"text": error}}
+                                for error in self.errors
+                                if error.startswith("model chunk ")
+                            ],
+                        }
+                    ],
                 }
             ],
         }
@@ -356,23 +374,16 @@ def _safe_evidence(text: str) -> str:
     return clean[:300]
 
 
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(errors="replace")
-    except Exception:
-        return ""
-
-
 def finding_from_dict(obj: dict[str, Any], index: int = 0) -> Finding | None:
     if not isinstance(obj, dict):
         return None
-    file = str(obj.get("file") or obj.get("path") or "").strip().lstrip("./")
+    file = str(obj.get("file") or obj.get("path") or "").strip().removeprefix("./")
     try:
         line = int(obj.get("line") or 0)
     except Exception:
         line = 0
     problem = _norm(str(obj.get("problem") or obj.get("message") or ""))
-    evidence = _norm(str(obj.get("evidence") or ""))
+    evidence = str(obj.get("evidence") or "").strip()
     if not file or line <= 0 or not problem or not evidence:
         return None
     sev = str(obj.get("severity") or "minor").strip().lower()
@@ -407,6 +418,47 @@ def finding_from_dict(obj: dict[str, Any], index: int = 0) -> Finding | None:
     )
 
 
+def _has_cited_evidence(file: FileDiff, finding: Finding) -> bool:
+    """Match the quote at its new-side range or at the anchor of a deleted run."""
+    quote = finding.evidence.strip()
+    length = len(quote.splitlines())
+    end = finding.end_line if finding.end_line is not None else finding.line + length - 1
+    if not quote or end < finding.line:
+        return False
+    for hunk in file.hunks:
+        if finding.line not in hunk.new_range():
+            continue
+        rows: list[str] = []
+        removed: list[str] = []
+
+        def matches_removed() -> bool:
+            anchor = max(1, min(hunk.new_start + len(rows), hunk.new_range().stop - 1))
+            return (
+                anchor == finding.line
+                and (finding.end_line in (None, finding.line))
+                and quote in "\n".join(removed)
+            )
+
+        for raw in hunk.lines:
+            if raw.startswith("-"):
+                removed.append(raw[1:])
+            elif raw.startswith(("+", " ")):
+                if removed and matches_removed():
+                    return True
+                removed.clear()
+                rows.append(raw[1:])
+        if removed and matches_removed():
+            return True
+        offset = finding.line - hunk.new_start
+        stop = end - hunk.new_start + 1
+        if 0 <= offset < stop <= len(rows):
+            cited = "\n".join(rows[offset:stop])
+            pos = cited.find(quote)
+            if 0 <= pos < len(rows[offset]):
+                return True
+    return False
+
+
 def validate_findings(
     findings: Iterable[Finding],
     diff: Any,
@@ -418,11 +470,10 @@ def validate_findings(
     valid: list[Finding] = []
     dropped: list[tuple[Finding, str]] = []
     by_path = {f.path: f for f in getattr(diff, "files", ())}
-    changed = {p: fd.changed_new_lines() for p, fd in by_path.items()}
     in_hunk = {p: fd.new_lines_in_hunk() for p, fd in by_path.items()}
     seen: set[tuple[str, int, str]] = set()
     for f in findings:
-        path = f.file.replace("\\", "/").lstrip("./")
+        path = f.file.replace("\\", "/").removeprefix("./")
         fd = by_path.get(path)
         if fd is None:
             dropped.append((f, "file is not part of the reviewed diff"))
@@ -430,27 +481,11 @@ def validate_findings(
         if fd.binary or fd.skipped:
             dropped.append((f, "file was skipped"))
             continue
-        # Allow the changed line and nearby context, but nothing outside the
-        # hunk: a hallucinated line number is the most common failure.
-        allowed = set(changed.get(path, set()))
-        for ln in range(max(1, f.line - context_lines), f.line + context_lines + 1):
-            if ln in in_hunk.get(path, set()):
-                allowed.add(ln)
-        if f.line not in allowed and f.line not in in_hunk.get(path, set()):
+        if f.line not in in_hunk[path]:
             dropped.append((f, f"line {f.line} is not in the diff"))
             continue
-        file_path = Path(repo_root) / path
-        body = _read_text(file_path)
-        evidence = _norm(f.evidence)
-        if body:
-            if evidence not in _norm(body):
-                # Deleted-line findings are still valid if the quote exists in
-                # the diff itself.
-                if evidence not in _norm(getattr(diff, "raw", "")):
-                    dropped.append((f, "evidence does not appear in the file"))
-                    continue
-        elif evidence not in _norm(getattr(diff, "raw", "")):
-            dropped.append((f, "evidence does not appear in the diff"))
+        if not _has_cited_evidence(fd, f):
+            dropped.append((f, "evidence does not match the cited lines of the diff"))
             continue
         key = (path, f.line, f.rule_id or f.problem[:80])
         if key in seen:

@@ -27,8 +27,8 @@ still accepted: `/review main` means `sk review --base main`.
 ## What a finding contains
 
 Each finding must name a file, a new-file line that is inside the diff, and an
-exact evidence quote that appears in the file (or in the diff for deleted
-code). Findings that fail those checks are dropped and counted — they are not
+quote from that line or its stated range in the reviewed diff. A quote of
+removed code must belong to the deletion at that location. Findings that fail those checks are dropped and counted — they are not
 shown with a lower confidence. Every finding also has:
 
 - severity: `blocker`, `major`, `minor`, `nit`
@@ -96,6 +96,9 @@ fixture:
 | `correctness/mutable-default` | minor | correctness |
 | `correctness/bare-except` | minor | correctness |
 
+The checks read the Git blob for staged and committed changes. They use
+the working file for working-tree changes. When a remote Python postimage
+is unavailable, the report identifies the skipped built-in checks.
 The checks are deterministic AST checks over changed Python lines; a model can
 report the same issue separately, but the deterministic finding wins the dedupe.
 `security/weak-hash` allows the explicit `usedforsecurity=False` cache-key
@@ -168,6 +171,10 @@ output, or whether the review runs.
 
 ## Verification
 
+Staged, branch, commit, and PR verification run in a temporary checkout of the
+selected tracked files. Project tools must be available on the executable path.
+An unavailable revision returns `unknown`.
+
 `sk review --verify` runs post-edit verification for the reviewed files: fast
 syntax checks plus the project's configured lint/typecheck checks. It uses the
 same approval gate and audit ledger as `sk check`; project checks are loaded
@@ -221,7 +228,10 @@ the flag, the effective review pack controls the threshold (built-in default:
 `never`). `--json` emits the full machine-readable report, including the pack
 hash and any pack warnings. Review warnings (model chunk failures, skipped
 files, truncation) are in the report; they do not erase the findings that were
-validated.
+validated. An unreadable or malformed model response marks that chunk
+incomplete and excludes its lines from coverage. The CLI exits with status
+1, JSON exposes `summary.model_complete`, and SARIF records the failed
+invocation. An explicit empty findings list is a successful model response.
 
 ## Local feedback memory
 

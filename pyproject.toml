@@ -80,11 +80,21 @@ path = "src/sk/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/sk"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"pyproject.toml" = "sk/_bundle/pyproject.toml"
+"uv.lock" = "sk/_bundle/uv.lock"
+"docs" = "sk/_bundle/docs"
+"skills" = "sk/_bundle/skills"
+"README.md" = "sk/_bundle/README.md"
+"LICENSE" = "sk/_bundle/LICENSE"
+
 [tool.hatch.build.targets.sdist]
 include = [
     "src",
     "tests",
     "docs",
+    "skills",
+    "uv.lock",
     "README.md",
     "LICENSE",
     "pyproject.toml",

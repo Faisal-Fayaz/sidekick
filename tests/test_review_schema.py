@@ -202,3 +202,12 @@ def test_fail_on_threshold():
     assert fail_on_threshold(findings, "major") is True
     assert fail_on_threshold(findings, "blocker") is False
     assert fail_on_threshold(findings, "minor") is True
+
+
+def test_cited_quote_must_start_on_the_reported_line(tmp_path):
+    diff = _diff(tmp_path)
+    wrong = _finding(line=1, end_line=2)
+    valid, dropped = validate_findings([wrong], diff, repo_root=str(tmp_path))
+    assert valid == [] and len(dropped) == 1
+    quote = _finding(line=1, end_line=2, evidence="x = 1\ny = eval(user)")
+    assert validate_findings([quote], diff, repo_root=str(tmp_path)) == ([quote], [])

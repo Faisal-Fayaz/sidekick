@@ -109,7 +109,7 @@ def test_a_build_uses_the_locked_requirements(tmp_path, monkeypatch):
         if argv[:2] == ["uv", "build"]:
             _wheel(tmp_path / "built" / bundle.WHEELS_DIR, sidekick())
             return 0, "", ""
-        if argv[:2] == ["uvx", "pip"]:
+        if argv[0] == "uvx" and "download" in argv:
             return 0, "", ""
         return 0, "", ""
 
@@ -121,7 +121,7 @@ def test_a_build_uses_the_locked_requirements(tmp_path, monkeypatch):
 
     out = tmp_path / "out"
     mod.build_bundle(out, source=source)
-    assert seen["argv"][:2] == ["uvx", "pip"]  # the last call was the download
+    assert seen["argv"][0] == "uvx" and "download" in seen["argv"]
     assert (out / "skills").is_dir()
     assert (out / "LICENSE").is_file()
     ok, problems = mod.verify_bundle(out)

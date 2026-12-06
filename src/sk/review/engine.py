@@ -16,7 +16,7 @@ from typing import Any, Callable
 from . import checks
 from . import model as model_mod
 from . import signals as signals_mod
-from .diff import DiffModel, collect_diff, iter_chunks
+from .diff import DiffError, DiffModel, collect_diff, review_chunks, verification_root
 from .intent import resolve_intent
 from .pack import filter_diff, load_review_pack
 from .providers import ProviderError, post_review
@@ -152,37 +152,55 @@ def review(
     diff = filter_diff(diff, pack.include, pack.ignore)
     verification = None
     if opts.verify:
-        from ..verify import verify_files
+        from ..verify import VerificationResult, verify_files
 
         verify_paths = [
             f.path for f in diff.files if not f.binary and f.status != "D" and not f.skipped
         ]
-        verification = verify_files(
-            verify_paths,
-            cwd=diff.repo_root,
-            trust_project=opts.trust_project,
-            approve=approve,
-            session=opts.session or "review",
-            provider=str(getattr(cfg, "provider", "")),
-            host="",
-        ).to_dict()
-    findings: list[Finding] = checks.deterministic_findings(diff, pack.rules)
+        try:
+            with verification_root(diff) as root:
+                verification = verify_files(
+                    verify_paths,
+                    cwd=root,
+                    trust_project=opts.trust_project,
+                    approve=approve,
+                    session=opts.session or "review",
+                    provider=str(getattr(cfg, "provider", "")),
+                    host="",
+                ).to_dict()
+        except (DiffError, OSError) as exc:
+            verification = VerificationResult(
+                status="unknown", root=diff.repo_root, files=tuple(verify_paths), errors=(str(exc),)
+            ).to_dict()
+    warnings = list(pack.warnings)
+    findings = checks.deterministic_findings(diff, pack.rules, warnings=warnings)
     errors: list[str] = []
-    chunks = list(iter_chunks(diff, max_chars=pack.max_chars))
+    chunks = list(review_chunks(diff, max_chars=pack.max_chars))
     call = completer or model_mod.complete
     total = len(chunks)
     rules_text = pack.rule_prompt()
+    reviewed = 0
     for i, chunk in enumerate(chunks, 1):
-        prompt = _review_prompt(diff, chunk, i, total, rules_text=rules_text)
+        prompt = _review_prompt(diff, chunk.text, i, total, rules_text=rules_text)
         try:
             raw = call(cfg, system=SYSTEM_PROMPT, user=prompt, max_tokens=4096)
+            candidates = model_mod.parse_findings(raw)
         except Exception as e:  # noqa: BLE001 - a chunk failure must not lose the report
             errors.append(f"model chunk {i}/{total}: {str(e)[:240]}")
             continue
-        for j, obj in enumerate(model_mod.parse_findings(raw)):
+        malformed = 0
+        for j, obj in enumerate(candidates):
             f = finding_from_dict(obj, index=len(findings) + j)
             if f is not None:
                 findings.append(f)
+            else:
+                malformed += 1
+        if malformed:
+            errors.append(
+                f"model chunk {i}/{total}: {malformed} finding(s) missing required fields"
+            )
+        else:
+            reviewed += chunk.changed_lines
 
     valid, dropped = validate_findings(
         findings, diff, repo_root=diff.repo_root, context_lines=pack.context_lines
@@ -205,10 +223,6 @@ def review(
         if assess_error:
             errors.append(assess_error)
 
-    model_failed = any(e.startswith("model chunk") for e in errors)
-    reviewed = (
-        0 if model_failed else diff.changed_lines if not diff.truncated else _reviewed_lines(diff)
-    )
     report = ReviewReport(
         target=diff.target,
         ref=diff.ref,
@@ -224,7 +238,7 @@ def review(
         provider=str(getattr(cfg, "provider", "")),
         review_pack_hash=pack.hash,
         fail_on=pack.fail_on,
-        pack_warnings=list(pack.warnings)
+        pack_warnings=warnings
         + (
             [
                 f"{feedback_suppressed} finding(s) suppressed by local review feedback "
@@ -235,7 +249,7 @@ def review(
         ),
         latency_ms=int((time.time() - started) * 1000),
         token_cost=0.0,
-        truncated=diff.truncated,
+        truncated=diff.truncated or any(chunk.truncated for chunk in chunks),
         errors=errors,
         skipped=[Skip(path=s.path, reason=s.reason) for s in diff.skipped],
         verification=verification,
@@ -398,9 +412,3 @@ def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
         by_line[line_key] = f
         out.append(f)
     return out
-
-
-def _reviewed_lines(diff: DiffModel) -> int:
-    # For a truncated diff, count changed lines in files whose hunks survived
-    # the parse. This is conservative and never claims more than was sent.
-    return sum(len(f.changed_new_lines()) for f in diff.files)

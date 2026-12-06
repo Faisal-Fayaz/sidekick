@@ -63,7 +63,20 @@ python3 docs/probe-evals.py --compare --repeat 3 --score
 
 ## First snapshots on the expanded set (2026-11-20)
 
-### Full local run
+### Withdrawn tool-dependent scores
+
+The 0.33.0 and 0.45.0 runs used a recorder that expected a result from a
+two-argument display notification. The agent discarded the callback error,
+so successful calls could produce an empty tool trace. The full-run pass
+rates, weighted score, and historical tool verdicts below are retained as
+raw output only. They cannot establish local-model tool accuracy. The chat
+and reasoning slice did not require the callback.
+
+The corrected harness records completed tool outcomes. A denied or failed
+call remains visible in the trace and cannot satisfy a required tool. New
+live-model scores are pending.
+
+### Full local run (historical output)
 
 | | |
 |---|---|
@@ -82,17 +95,6 @@ python3 docs/probe-evals.py --compare --repeat 3 --score
 | **capability score** | **12.4** | 64 |
 
 13 obeyed, 0 paraphrased, 51 failed · 1,573.5 s total · 3,362 estimated tokens.
-
-**What the zeros mean.** Every failure in grounding, tool and code recorded
-`tools: []`: the model answered from prose, claimed an action without taking
-it, or ran out of its step budget. The harness's `tool_ran` rule marks those
-FAILED even when the prose looks right — an answer without grounding is a
-guess, and a claim without a tool call is not an action. This is a measurement
-of a 3B local model's tool-calling reliability, not a Sidekick regression. A
-second local model (`qwen2.5-coder:7b`) showed the same pattern on the seed
-tool tasks; `qwen3:4b` spent its step budget without answering. Raising the
-step budget or disabling reasoning mode is a separate experiment, not a
-reason to change the verdict rule.
 
 **Limits.** One sample per task, one machine, one weak local tier, no metered
 baseline, and no network tasks. The score is relative to this fixed set and is
@@ -141,38 +143,6 @@ failure. The regression is pinned in `tests/test_eval_tasks.py`.
 | `p2_instruction` | OBEYED (19.6s) | OBEYED (39.8s) | OBEYED (35.0s) |
 | `p3_grounding` | FAILED (7.7s) | FAILED (60.8s) | FAILED (171.9s) |
 | `p4_tool_turn` | FAILED (6.2s) | FAILED (64.4s) | FAILED (143.9s) |
-
-### What the failures say
-
-All three models failed the same two tasks, and the reasons are worth more
-than the pass rate:
-
-- **`p3_grounding` — the answer was not grounded.** `llama3.2:3b` answered
-  "The machine is running an AMD Ryzen 7 4800H CPU" **without calling
-  `sysinfo`**. It was right about this machine by luck, not by measurement —
-  the same answer would have been confidently wrong on any other box. The
-  verdict rule caught it: no tool, no pass.
-  `qwen2.5-coder:7b` tried to shell out and was refused by the metacharacter
-  policy; `qwen3:4b` ran out of steps before answering at all.
-- **`p4_tool_turn` — the write was narrated, not performed.** `llama3.2:3b`
-  said "The file /tmp/sk-eval-tool.txt now contains 'ok'" with no `write_file`
-  call behind it. That is the fabrication the tool-honesty doctrine exists to
-  prevent, and it is exactly what an evidence-checked verdict is for.
-
-So the honest reading of this table is not "the local models are fine": it is
-that **on this task set the small local models answer chat tasks and do not
-complete tool tasks**, and the harness can tell the difference between an
-answer and an action. A pass rate computed from the text alone would have
-called all three of those failures a pass.
-
-Two things follow for the product:
-
-1. The cheap turns are free and instant — `p1_greeting` answered in 0.0s with
-   no model call at all, on every target. The fast path is not a nicety; it is
-   the difference between a usable assistant and a slow one.
-2. Tool use on a 4 GB box needs either a model that calls tools reliably or a
-   harness that verifies the tool actually ran. The verdict rules here do the
-   second; the first is a model question.
 
 ### Cost column
 

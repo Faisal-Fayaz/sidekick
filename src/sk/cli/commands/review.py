@@ -195,7 +195,7 @@ def review_cmd(
     if verification.get("status") in ("fail", "unknown"):
         raise typer.Exit(1)
 
-    if fail_on_threshold(report.findings, fail or report.fail_on):
+    if report.model_failed or fail_on_threshold(report.findings, fail or report.fail_on):
         raise typer.Exit(1)
 
 

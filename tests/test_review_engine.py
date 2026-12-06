@@ -484,3 +484,63 @@ def test_review_without_verify_skips_checks(repo, monkeypatch):
         options=ReviewOptions(assess="never"),
     )
     assert report.verification is None
+
+
+@pytest.mark.parametrize("target", ["staged", "commit", "base"])
+def test_review_uses_the_git_version_after_a_worktree_edit(repo, target):
+    file = repo / "app.py"
+    base = _git(repo, "rev-parse", "HEAD")
+    file.write_text("def collect(items=[]):\n    return items\n")
+    _git(repo, "add", "app.py")
+    if target != "staged":
+        _git(repo, "commit", "-qm", "change default")
+    args = (
+        {"staged": True} if target == "staged" else {target: "HEAD" if target == "commit" else base}
+    )
+    file.write_text("def collect(items=None):\n    return items\n")
+    report = review(
+        cwd=str(repo),
+        cfg=_cfg(),
+        options=ReviewOptions(assess="never"),
+        completer=_completer('{"findings":[]}'),
+        **args,
+    )
+    assert [f.rule_id for f in report.findings] == ["correctness/mutable-default"]
+    assert report.findings[0].evidence == "def collect(items=[]):"
+
+
+def test_verification_reads_staged_files_and_preserves_checkout(repo):
+    file = repo / "app.py"
+    file.write_text("bad =\n")
+    _git(repo, "add", "app.py")
+    file.write_text("good = True\n")
+    report = review(
+        cwd=str(repo),
+        staged=True,
+        cfg=_cfg(),
+        completer=_completer('{"findings":[]}'),
+        options=ReviewOptions(assess="never", verify=True),
+        approve=lambda *a: True,
+    )
+    assert report.verification["status"] == "fail", report.verification
+    assert file.read_text() == "good = True\n"
+    assert _git(repo, "show", ":app.py") == "bad ="
+
+
+def test_malformed_chunk_does_not_claim_coverage(repo):
+    (repo / "app.py").write_text("first = 1\n" * 8)
+    (repo / "other.py").write_text("second = 2\n" * 8)
+    _git(repo, "add", ".")
+    replies = iter(['{"findings":[]}', "I could not finish."])
+    report = review(
+        cwd=str(repo),
+        staged=True,
+        cfg=_cfg(),
+        completer=lambda *a, **kw: next(replies),
+        options=ReviewOptions(assess="never", max_chars=160),
+    )
+    assert report.reviewed_lines == 8
+    assert report.changed_lines == 16
+    assert report.model_failed and not report.to_dict()["summary"]["model_complete"]
+    assert "incomplete" in report.to_markdown()
+    assert not report.to_sarif()["runs"][0]["invocations"][0]["executionSuccessful"]

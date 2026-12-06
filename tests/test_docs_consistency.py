@@ -83,7 +83,9 @@ def test_the_benchmark_table_agrees_with_the_website():
 
     readme = _read("README.md")
     content = _read("website/src/data/content.ts")
-    rows = re.findall(r"\| `(ollama/[^`]+)` \| ([0-9.]+) \| ([0-9.]+s) \| (\d+) \|", readme)
+    rows = re.findall(
+        r"\| `(ollama/[^`]+)` \| ([0-9.]+|withdrawn) \| ([0-9.]+s) \| (\d+) \|", readme
+    )
     assert rows, "the README has no benchmark rows"
     for target, pass1, wall, tokens in rows:
         assert f"target: '{target}'" in content, f"{target} is not on the site"

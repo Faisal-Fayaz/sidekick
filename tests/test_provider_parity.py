@@ -249,7 +249,9 @@ def test_provider_parity(name, provider, tmp_path, monkeypatch):
 
     def fake_batch(batch, *a, **k):
         ctx.batch.extend(batch)
-        return [(scenario.tool_result or "ok", True) for _ in batch]
+        for name, args in batch:
+            k["on_tool_result"](name, args, scenario.tool_result or "ok", True)
+        return [(scenario.tool_result or "ok", False) for _ in batch]
 
     monkeypatch.setattr(agent, "_run_tools_batch", fake_batch)
 

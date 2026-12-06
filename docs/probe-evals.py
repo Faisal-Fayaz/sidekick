@@ -112,16 +112,17 @@ def run_task(task: dict, cfg, *, allow_network: bool) -> dict:
         if first_token["at"] is None:
             first_token["at"] = time.monotonic()
 
-    def on_tool(name: str, _args: dict, result) -> None:
+    def on_tool_result(name: str, _args: dict, result: str, ok: bool) -> None:
         tools_used.append(name)
-        results[name] = str(result)
+        if ok:
+            results[name] = result
 
     try:
         answer = run_agent(
             task["prompt"],
             [],
             cfg,
-            on_tool=on_tool,
+            on_tool_result=on_tool_result,
             on_token=on_token,
             approve=lambda name, args: True,
             session=session,
@@ -132,12 +133,11 @@ def run_task(task: dict, cfg, *, allow_network: bool) -> dict:
 
     expected = list(task.get("expect") or [])
     from_tool = task.get("expect_from")
-    if from_tool:
-        derived = _expected_from_tool(from_tool, results)
-        if derived:
-            expected.append(derived)
+    derived = _expected_from_tool(from_tool, results) if from_tool else ""
+    if derived:
+        expected.append(derived)
     needed = str(task.get("tool") or "")
-    tool_ran = (not needed) or needed in tools_used
+    tool_ran = (not needed or needed in results) and (not from_tool or bool(derived))
 
     from sk.tokens import estimate_tokens
 

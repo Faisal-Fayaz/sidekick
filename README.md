@@ -209,8 +209,9 @@ sk bundle install --in /media/bundle --into /opt/sidekick
 /opt/sidekick/bin/sk --version
 ```
 
-The bundle holds the Sidekick wheel, every locked dependency as a wheel, the
-skills, and the documentation — 61 files, about **10 MB** for this release.
+On the connected machine, the installed Sidekick package supplies its own
+source, dependency lock, skills, and documentation. The build uses `uv` to
+produce a bundle for the same Python version and platform.
 A manifest records the sha256 and size of every file; a changed, missing or
 undeclared file makes verification fail, and the installer refuses to install
 an unverified bundle. It installs with
@@ -462,24 +463,19 @@ root, and it does not stop anything the agent itself can read.
 
 ## Benchmarks
 
-Measured, not folklore. A fixed task set — a greeting, a short-answer
-instruction, a grounding one-liner, a tool turn — run against real models on a
-4 GB box (Ryzen 7 4800H, 7 GB RAM, GTX 1650), 2026-11-12, Sidekick 0.33.0.
+The historical runs below measured elapsed time and estimated tokens on a
+Ryzen 7 4800H with 7 GB RAM and a GTX 1650 (4 GB), using Sidekick 0.33.0.
+Their pass rates are withdrawn. The evaluation recorder missed completed tool
+calls and scored those tasks as failures.
 
 | target | pass@1 | wall/task | tokens | cost |
 |---|---|---|---|---|
-| `ollama/llama3.2:3b` | 0.50 | 8.2s | 91 | no API bill |
-| `ollama/qwen2.5-coder:7b` | 0.50 | 40.0s | 83 | no API bill |
-| `ollama/qwen3:4b` | 0.50 | 87.8s | 174 | no API bill |
+| `ollama/llama3.2:3b` | withdrawn | 8.2s | 91 | no API bill |
+| `ollama/qwen2.5-coder:7b` | withdrawn | 40.0s | 83 | no API bill |
+| `ollama/qwen3:4b` | withdrawn | 87.8s | 174 | no API bill |
 
-**A task that needed a tool and never called one is a failure, whatever the
-answer says** — an ungrounded answer is a guess. That rule is why the two
-tool tasks are failures here and not passes: one model answered the grounding
-question without calling `sysinfo` (right by luck, not by measurement), and
-another narrated a file write it never performed. A local model has no API bill
-— the cost is electricity, which is not on the invoice.
-
-Methodology, per-task detail, and the caveats: [`docs/eval/results.md`](docs/eval/results.md).
+The updated harness records successful tool outcomes before scoring tasks.
+The historical outputs and correction are in [the benchmark results](docs/eval/results.md).
 Regenerate it yourself:
 
 ```bash

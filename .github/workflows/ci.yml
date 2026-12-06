@@ -247,6 +247,18 @@ jobs:
       - name: Build sdist + wheel
         run: uv build
 
+      - name: Build and install an offline bundle from the wheel
+        run: |
+          uv venv "$RUNNER_TEMP/wheel-env" --python 3.12
+          uv pip install --python "$RUNNER_TEMP/wheel-env/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          wheel-env/bin/sk bundle build --out offline-bundle
+          wheel-env/bin/sk bundle verify --in offline-bundle
+          UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never wheel-env/bin/sk bundle install --in offline-bundle --into offline-env
+          offline-env/bin/sk --version
+          test -f offline-bundle/docs/sdk.md
+          test -d offline-bundle/skills
+
       - name: Verify metadata
         run: uvx twine check dist/*
 
